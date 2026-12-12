@@ -95,3 +95,67 @@ def test_build_vocab():
     assert vocab[257] == b"aaa"
     assert vocab[258] == b"aaab"
     assert len(vocab) == 259
+
+
+# ---------- Stage C ----------
+from src.data.bpe import BPETokenizer
+
+TEXTS = [
+    "hello world",
+    "Tom said, \"Let's play!\"",
+    "café ñandú",
+    "curly “quotes” and ’apostrophes’ — dash…",
+    "emoji 😀 and 日本語",
+    "",
+]
+
+
+def test_roundtrip_untrained_tokenizer():
+    tok = BPETokenizer()  # no merges: ids are just the raw bytes
+    for s in TEXTS:
+        assert tok.decode(tok.encode(s)) == s
+
+
+def test_roundtrip_trained_tokenizer():
+    words = {b"the": 10, b"cat": 5, b"sat": 4, b"on": 6, b"mat": 3, b"hello": 2, b"world": 2}
+    tok = BPETokenizer.train(words, vocab_size=300)
+    for s in TEXTS + ["the cat sat on the mat"]:
+        assert tok.decode(tok.encode(s)) == s
+
+
+def test_encode_hand_worked_example():
+    tok = BPETokenizer.train({b"aaabdaaabac": 1}, vocab_size=259)
+    assert tok.encode("aaabdaaabac") == [258, 100, 258, 97, 99]
+
+
+def test_merges_apply_in_learned_order():
+    # Rule 1 merges (a,b)=256, rule 2 merges (b,c)=257. On "abc" both match, and the
+    # earlier rule must win: [256, 99]. Applying rule 2 first would give [97, 257].
+    tok = BPETokenizer(merges=[((97, 98), 256), ((98, 99), 257)])
+    assert tok.encode("abc") == [256, 99]
+
+
+def test_merges_build_on_earlier_merges():
+    tok = BPETokenizer(merges=[((98, 99), 256), ((97, 256), 257)])
+    assert tok.encode("abc") == [257]
+
+
+def test_decode_partial_multibyte_does_not_crash():
+    tok = BPETokenizer()
+    ids = tok.encode("é")  # two bytes: [195, 169]
+    assert len(ids) == 2
+    assert tok.decode(ids[:1]) == "�"
+
+
+def test_empty_and_single_character():
+    tok = BPETokenizer.train({b"ab": 1}, vocab_size=257)
+    assert tok.encode("") == []
+    assert tok.encode("a") == [97]
+    assert tok.decode([]) == ""
+
+
+def test_trained_tokenizer_compresses():
+    words = {b"the": 10, b"cat": 5, b"sat": 4, b"on": 6, b"mat": 3}
+    tok = BPETokenizer.train(words, vocab_size=280)
+    s = "the cat sat on the mat"
+    assert len(tok.encode(s)) < len(s.encode("utf-8"))
