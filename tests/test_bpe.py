@@ -159,3 +159,86 @@ def test_trained_tokenizer_compresses():
     tok = BPETokenizer.train(words, vocab_size=280)
     s = "the cat sat on the mat"
     assert len(tok.encode(s)) < len(s.encode("utf-8"))
+
+
+# ---------- Stage D ----------
+from src.data.bpe import EOT, count_chunks, split_chunks
+
+CORPUS = (
+    "Once upon a time, there was a little girl named Lily. She loved her cat, Tom! "
+    "\"Let's play,\" said Lily. They played all day; it was 3 o'clock when Mom called.\n"
+) * 20
+
+
+def _replay_encode(tok, text):
+    """Slow reference encoder: apply every merge, in learned order, to each chunk."""
+    out = []
+    for chunk in split_chunks(text):
+        ids = list(chunk.encode("utf-8"))
+        for pair, new_id in tok.merges:
+            ids = merge(ids, pair, new_id)
+        out.extend(ids)
+    return out
+
+
+def test_split_chunks_expected_pieces():
+    assert split_chunks("Hello, world! It's 2 big.") == [
+        "Hello", ",", " world", "!", " It", "'", "s", " 2", " big", ".",
+    ]
+
+
+def test_split_chunks_double_space():
+    assert split_chunks("a  b") == ["a", " ", " b"]
+
+
+def test_split_chunks_reassemble_exactly():
+    for s in TEXTS + ["a  b\n\nc   ", "  leading", "trailing  ", "snake_case_name", "x\ty\r\nz"]:
+        assert "".join(split_chunks(s)) == s
+
+
+def test_merges_never_cross_chunk_boundaries():
+    tok = BPETokenizer.train(count_chunks([CORPUS]), vocab_size=400)
+    for token_id, data in tok.vocab.items():
+        if token_id >= 256 and token_id != tok.eot_id:
+            # a merged token may contain a space only at its start (" word"), never at its end
+            assert not (len(data) > 1 and data.endswith(b" ") and data.strip() != b"")
+
+
+def test_rank_based_encode_matches_replay():
+    tok = BPETokenizer.train(count_chunks([CORPUS]), vocab_size=400)
+    for s in [CORPUS, "Lily and Tom played!", "unseen words: zebra, quokka 42", ""]:
+        assert tok.encode(s) == _replay_encode(tok, s)
+
+
+def test_eot_id_and_roundtrip():
+    tok = BPETokenizer.train(count_chunks([CORPUS]), vocab_size=300)
+    assert tok.eot_id == 256 + len(tok.merges)
+    assert tok.encode(EOT) == [tok.eot_id]
+    s = f"first story.{EOT}second story.{EOT}"
+    ids = tok.encode(s)
+    assert ids.count(tok.eot_id) == 2
+    assert tok.decode(ids) == s
+
+
+def test_eot_never_produced_by_merges():
+    tok = BPETokenizer.train(count_chunks([f"abc{EOT}abc{EOT}abc"] * 5), vocab_size=300)
+    assert all(new_id != tok.eot_id for _, new_id in tok.merges)
+    assert b"<|" not in b"".join(tok.vocab[i] for i in range(256, tok.eot_id))
+
+
+def test_cache_does_not_change_results():
+    tok = BPETokenizer.train(count_chunks([CORPUS]), vocab_size=350)
+    first = tok.encode(CORPUS)
+    second = tok.encode(CORPUS)  # now served from the cache
+    assert first == second
+
+
+def test_save_load_roundtrip(tmp_path):
+    tok = BPETokenizer.train(count_chunks([CORPUS]), vocab_size=350)
+    path = tmp_path / "tok.json"
+    tok.save(path)
+    tok2 = BPETokenizer.load(path)
+    assert tok2.merges == tok.merges
+    assert tok2.eot_id == tok.eot_id
+    s = f"Lily and Tom played all day.{EOT}"
+    assert tok2.encode(s) == tok.encode(s)
